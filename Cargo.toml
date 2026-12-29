@@ -4,3 +4,6 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+burn = { version = "0.23.0-pre.4", features = ["std", "cpu", "wgpu", "extension"], default-features = false }
+serde = "1.0.230"
+serde_json = "1.0.157"
