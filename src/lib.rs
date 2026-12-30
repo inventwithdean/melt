@@ -1,1 +1,1 @@
-mod qwen4_moe;
+pub mod qwen4_moe;

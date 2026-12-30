@@ -1,4 +1,5 @@
 mod cache;
+pub mod config;
 mod gated_delta_net;
 mod hyper_connection;
 mod mixture_of_experts;
