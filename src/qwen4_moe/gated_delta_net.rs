@@ -1,7 +1,16 @@
 use burn::{
     Tensor,
-    tensor::{activation::silu, module::conv1d, ops::ConvOptions, s},
+    nn::conv::Conv1d,
+    tensor::{
+        Bool,
+        activation::silu,
+        module::conv1d,
+        ops::{ConvOptions, PadMode},
+        s,
+    },
 };
+
+use crate::qwen4_moe::cache;
 
 // conv_state are all zeros on the first run
 fn causal_conv1d_fn(
@@ -19,7 +28,6 @@ fn causal_conv1d_fn(
     // If K is 4, then first token this turn will get to look at previous 3 tokens (maybe from prefill) and itself
 
     // Get the last (kernel_size - 1) tokens as the new conv_state
-    let total_len = conv_input.dims()[2];
     let kernel_size = weight.dims()[2];
     let new_conv_state = conv_input
         .clone()
@@ -34,4 +42,180 @@ fn causal_conv1d_fn(
     );
 
     (silu(out), new_conv_state)
+}
+
+fn causal_conv1d_forward(
+    conv1d: &Conv1d,
+    hidden_states: Tensor<3>,
+    cache: &mut cache::GatedDeltaNetCache,
+) -> Tensor<3> {
+    // conv1d: The depthwise convolution, whose weights and kernel size will be used
+    // hidden_states: (batch_size, channels, seq_len)
+    // cache: GatedDeltaNet cache holding conv cache
+    // layer_idx: The index of this layer in cache
+
+    let batch_size = hidden_states.dims()[0];
+    let weight = conv1d.weight.val();
+    let device = hidden_states.device();
+
+    // Get conv cache
+    let conv_state = cache.conv_state.take().unwrap_or_else(|| {
+        let [conv_dim, _, kernel_size] = weight.dims();
+        Tensor::zeros([batch_size, conv_dim, kernel_size - 1], &device)
+    });
+
+    let (out, new_conv_state) = causal_conv1d_fn(
+        hidden_states,
+        conv_state,
+        weight,
+        conv1d.bias.as_ref().map(|p| p.val()),
+    );
+
+    // Update conv cache
+    cache.conv_state = Some(new_conv_state);
+    out
+}
+
+// L2-normalization for keys and queries of GatedDeltaNet
+fn l2norm(x: Tensor<4>, eps: f32) -> Tensor<4> {
+    // x: (batch_size, num_v_heads, seq_len, k_head_dim)
+    let norm = (x.clone().square().sum_dim(3) + eps).sqrt();
+    x * norm.recip()
+}
+
+// query and key vectors should be L2-normalized
+fn burn_chunk_gated_delta_rule(
+    query: Tensor<4>,
+    key: Tensor<4>,
+    value: Tensor<4>,
+    g: Tensor<3>,
+    beta: Tensor<3>,
+    chunk_size: usize,
+    initial_state: Option<Tensor<4>>,
+) {
+    // query: (batch_size, seq_len, num_k_heads, k_head_dim)
+    // key:   (batch_size, seq_len, num_k_heads, k_head_dim)
+    // value: (batch_size, seq_len, num_v_heads, v_head_dim)
+
+    // decay in log space for each token per value head
+    // g: (batch_size, seq_len, num_v_heads)
+    // write strength for each token per value head
+    // beta: (batch_size, seq_len, num_v_heads)
+
+    // chunk_size: size of chunks along the seq_len dimension
+
+    let [batch_size, seq_len, num_k_heads, k_head_dim] = key.dims();
+    let [_, _, num_v_heads, v_head_dim] = value.dims();
+
+    // Each value head has its own state matrix of shape (k_head_dim, v_head_dim)
+    let recurrent_state_shape = [batch_size, num_v_heads, k_head_dim, v_head_dim];
+
+    // Grouped value attention factor
+    let n_rep = num_v_heads / num_k_heads;
+    // each query/key head serves gva_factor concurrent value heads
+    // If num_v_heads was 16 and num_k_heads was 8, then each query/key head would serve 2 concurrent value heads
+
+    // Convert query and key to (batch_size, seq_len, num_v_heads, k_head_dim)
+    let (query, key) = if n_rep != 1 {
+        let query = query
+            .unsqueeze_dim::<5>(3) // (batch_size, seq_len, num_k_heads, 1, k_head_dim)
+            .expand([batch_size, seq_len, num_k_heads, n_rep, k_head_dim])
+            .reshape([batch_size, seq_len, num_k_heads * n_rep, k_head_dim]); // (batch_size, seq_len, num_k_heads * n_rep, k_head_dim)
+        let key = key
+            .unsqueeze_dim::<5>(3)
+            .expand([batch_size, seq_len, num_k_heads, n_rep, k_head_dim])
+            .reshape([batch_size, seq_len, num_k_heads * n_rep, k_head_dim]);
+        (query, key)
+    } else {
+        (query, key)
+    };
+
+    let query = query.swap_dims(1, 2); // (batch_size, num_v_heads, seq_len, k_head_dim)
+    let key = key.swap_dims(1, 2); // (batch_size, num_v_heads, seq_len, k_head_dim)
+    let value = value.swap_dims(1, 2); // (batch_size, num_v_heads, seq_len, v_head_dim)
+    let beta = beta.swap_dims(1, 2); // (batch_size, num_v_heads, seq_len)
+    let decay = g.swap_dims(1, 2); // (batch_size, num_v_heads, seq_len)
+
+    let query = l2norm(query, 1e-6);
+    let key = l2norm(key, 1e-6);
+
+    let scaling = (query.dims()[3] as f32).sqrt().recip();
+    let query = query * scaling;
+
+    // Padding the seq_len dimension so tensor is perfectly divisible by chunk_size
+    let pad_size = (chunk_size - seq_len % chunk_size) % chunk_size;
+    let query = query.pad([(0, pad_size), (0, 0)], PadMode::Constant(0.0));
+    let key = key.pad([(0, pad_size), (0, 0)], PadMode::Constant(0.0));
+    let value = value.pad([(0, pad_size), (0, 0)], PadMode::Constant(0.0));
+    let beta = beta.pad([(0, pad_size)], PadMode::Constant(0.0));
+    let decay = decay.pad([(0, pad_size)], PadMode::Constant(0.0));
+
+    let total_seq_len = seq_len + pad_size;
+    let num_chunks = total_seq_len / chunk_size;
+
+    let v_beta = value.clone() * beta.clone().unsqueeze_dim(3);
+    let k_beta = key.clone() * beta.unsqueeze_dim(3);
+
+    // because these tensors are already padded to total_seq_len and num_chunks * chunk_size = total_seq_len
+    // we can simply reshape them
+    let query = query.reshape([batch_size, num_v_heads, num_chunks, chunk_size, k_head_dim]);
+    let key = key.reshape([batch_size, num_v_heads, num_chunks, chunk_size, k_head_dim]);
+    let k_beta = k_beta.reshape([batch_size, num_v_heads, num_chunks, chunk_size, k_head_dim]);
+    let v_beta = v_beta.reshape([batch_size, num_v_heads, num_chunks, chunk_size, v_head_dim]);
+    let decay = decay.reshape([batch_size, num_v_heads, num_chunks, chunk_size]);
+
+    let device = query.device();
+    // true strictly above the diagonal
+
+    let strictly_upper_mask: Tensor<2, Bool> =
+        Tensor::tril_mask([chunk_size, chunk_size], 0, &device); // (chunk_size, chunk_size)
+
+    // [..., t] is the (sum of logs) or (log of products) of decays between the start of the chunk and token t
+    let cum_decay = decay.cumsum(3); // (batch_size, num_v_heads, num_chunks, chunk_size)
+
+    //(batch_size, num_v_heads, num_chunks, chunk_size, 1) - (batch_size, num_v_heads, num_chunks, 1, chunk_size)
+    // -> (batch_size, num_v_heads, num_chunks, chunk_size, chunk_size)
+    let pairwise_decay =
+        cum_decay.clone().unsqueeze_dim::<5>(4) - cum_decay.clone().unsqueeze_dim::<5>(3);
+    let pairwise_decay = pairwise_decay.mask_fill(
+        strictly_upper_mask.unsqueeze_dims(&[0, 1, 2]),
+        f32::NEG_INFINITY,
+    );
+
+    let pairwise_decay = pairwise_decay.exp(); // (batch_size, num_v_heads, num_chunks, chunk_size, chunk_size)
+
+    // Let's denote batch_size by B
+    // (B, num_v_heads, num_chunks, chunk_size, k_head_dim) @ (B, num_v_heads, num_chunks, k_head_dim, chunk_size)
+    // -> (B, num_v_heads, num_chunks, chunk_size, chunk_size)
+    let ut_system = k_beta.clone().matmul(key.clone().transpose()) * pairwise_decay.clone();
+
+    // (B, num_v_heads, num_chunks, chunk_size, k_head_dim) @ (B, num_v_heads, num_chunks, k_head_dim, chunk_size)
+    // -> (B, num_v_heads, num_chunks, chunk_size, chunk_size)
+    let intra_chunk_attn = query.matmul(key.transpose()) * pairwise_decay;
+
+    // (B, num_v_heads, num_chunks, chunk_size, k_head_dim) * (B, num_v_heads, num_chunks, chunk_size, 1)
+    // -> (B, num_v_heads, num_chunks, chunk_size, k_head_dim)
+    let decayed_k_beta = k_beta * cum_decay.exp().unsqueeze_dim(4);
+
+    // Build the inverse by forward substitution
+
+    let mut ut_system = -ut_system.tril(-1); // Mask to only keep the strictly lower triangle
+    for i in 1..chunk_size {
+        let row = ut_system.clone().slice(s![.., .., .., i, ..i]);
+        let sub = ut_system.clone().slice(s![.., .., .., ..i, ..i]);
+        let updated = row.clone() + row.matmul(sub);
+        ut_system = ut_system.slice_assign(s![.., .., .., i, ..i], updated);
+    }
+    let eye: Tensor<5> = Tensor::<2>::eye(chunk_size, &device).unsqueeze_dims(&[0, 1, 2]);
+    let ut_system = ut_system + eye;
+
+    // (B, num_v_heads, num_chunks, chunk_size, chunk_size) @ (B, num_v_heads, num_chunks, chunk_size, v_head_dim)
+    // -> (B, num_v_heads, num_chunks, chunk_size, v_head_dim)
+    let new_values = ut_system.clone().matmul(v_beta);
+    // (B, num_v_heads, num_chunks, chunk_size, chunk_size) @ (B, num_v_heads, num_chunks, chunk_size, k_head_dim)
+    // -> (B, num_v_heads, num_chunks, chunk_size, k_head_dim)
+    let k_cumdecay = ut_system.matmul(decayed_k_beta);
+
+    let mut last_recurrent_state =
+        initial_state.unwrap_or(Tensor::zeros(recurrent_state_shape, &device));
 }

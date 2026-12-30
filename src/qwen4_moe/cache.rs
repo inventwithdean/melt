@@ -7,17 +7,17 @@ use crate::qwen4_moe::config;
 // recurrent_state is the fast-weight associative memory of the layer
 pub struct GatedDeltaNetCache {
     // (batch, conv_dim, kernel_size - 1)
-    conv_state: Option<Tensor<3>>,
+    pub conv_state: Option<Tensor<3>>,
     // (batch, num_v_heads, head_k_dim, head_v_dim)
-    recurrent_state: Option<Tensor<4>>,
+    pub recurrent_state: Option<Tensor<4>>,
 }
 
 // KV Cache for Qwen Sparse Attention layers
 pub struct QwenSparseAttentionCache {
     // (batch, num_k_heads, seq_len, head_dim)
-    keys: Option<Tensor<4>>,
+    pub keys: Option<Tensor<4>>,
     // (batch, num_v_heads, seq_len, head_dim)
-    values: Option<Tensor<4>>,
+    pub values: Option<Tensor<4>>,
 }
 
 pub enum LayerCache {
