@@ -52,7 +52,6 @@ fn causal_conv1d_forward(
     // conv1d: The depthwise convolution, whose weights and kernel size will be used
     // hidden_states: (batch_size, channels, seq_len)
     // cache: GatedDeltaNet cache holding conv cache
-    // layer_idx: The index of this layer in cache
 
     let batch_size = hidden_states.dims()[0];
     let weight = conv1d.weight.val();
@@ -153,6 +152,9 @@ fn burn_chunk_gated_delta_rule(
     let total_seq_len = seq_len + pad_size;
     let num_chunks = total_seq_len / chunk_size;
 
+    // A bit of Linear Algebra
+    // (I + L) new_values = v_beta
+    // new_values = (I + L)^-1 v_beta
     let v_beta = value.clone() * beta.clone().unsqueeze_dim(3);
     let k_beta = key.clone() * beta.unsqueeze_dim(3);
 
@@ -165,8 +167,8 @@ fn burn_chunk_gated_delta_rule(
     let decay = decay.reshape([batch_size, num_v_heads, num_chunks, chunk_size]);
 
     let device = query.device();
-    // true strictly above the diagonal
 
+    // true strictly above the diagonal
     let strictly_upper_mask: Tensor<2, Bool> =
         Tensor::tril_mask([chunk_size, chunk_size], 0, &device); // (chunk_size, chunk_size)
 
@@ -198,17 +200,36 @@ fn burn_chunk_gated_delta_rule(
     let decayed_k_beta = k_beta * cum_decay.clone().exp().unsqueeze_dim(4);
 
     // Build the inverse by forward substitution
-
+    // We wanted (I + L)^-1, but
+    // the inverse of (I + L) always has 1s on the diagonal and 0s above it too
+    // that means we can write the inverse as:
+    // (I + L)^-1 = I + M
+    // where M is also strictly lower triangular
+    // ut_system is now -L matrix, let's call it A
+    // A = -L, so I + L = I - A
+    // Because I + M is the inverse of I - A, multiplying must give I
+    // (I - A)(I + M) = I
+    // I + M - A - AM = I
+    // M = A + AM
     let mut ut_system = -ut_system.tril(-1); // Mask to only keep the strictly lower triangle
     for i in 1..chunk_size {
+        // Row i's raw -L weights
+        // (B, num_v_heads, num_chunks, 1, i)
         let row = ut_system.clone().slice(s![.., .., .., i, ..i]);
+        // The finished top-left i x i block (without the 1s on its diagonal)
+        // (B, num_v_heads, num_chunks, i, i)
         let sub = ut_system.clone().slice(s![.., .., .., ..i, ..i]);
+        // The substitution corrections from rows 0..i
+        // (1, i) @ (i, i) -> (1, i)
+        // row is now finished
         let updated = row.clone() + row.matmul(sub);
         ut_system = ut_system.slice_assign(s![.., .., .., i, ..i], updated);
     }
     let eye: Tensor<5> = Tensor::<2>::eye(chunk_size, &device).unsqueeze_dims(&[0, 1, 2]);
+    // (I + L)^-1 matrix
     let ut_system = ut_system + eye;
 
+    // We get new_values here, by doing ut_system @ v_beta
     // (B, num_v_heads, num_chunks, chunk_size, chunk_size) @ (B, num_v_heads, num_chunks, chunk_size, v_head_dim)
     // -> (B, num_v_heads, num_chunks, chunk_size, v_head_dim)
     let new_values = ut_system.clone().matmul(v_beta);
@@ -216,6 +237,7 @@ fn burn_chunk_gated_delta_rule(
     // -> (B, num_v_heads, num_chunks, chunk_size, k_head_dim)
     let k_cumdecay = ut_system.matmul(decayed_k_beta);
 
+    // (B, num_v_heads, k_head_dim, v_head_dim)
     let mut last_recurrent_state =
         initial_state.unwrap_or_else(|| Tensor::zeros(recurrent_state_shape, &device));
 
@@ -262,6 +284,9 @@ fn burn_chunk_gated_delta_rule(
 
         core_attn_out.push(out);
 
+        // Get the outer product and store it in the recurrent state
+        // (B, num_v_heads, k_head_dim, chunk_size) @ (B, num_v_heads, chunk_size, v_head_dim)
+        // -> (B, num_v_heads, k_head_dim, v_head_dim)
         last_recurrent_state = last_recurrent_state
             * chunk_decay
                 .clone()
@@ -272,7 +297,7 @@ fn burn_chunk_gated_delta_rule(
                 .slice(s![.., .., i, .., ..])
                 .squeeze_dim(2)
                 .transpose()
-                .matmul(v_new)
+                .matmul(v_new);
     }
 
     // (B, num_v_heads, chunk_size * num_chunks, v_head_dim)
