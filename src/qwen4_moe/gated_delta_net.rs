@@ -92,7 +92,7 @@ fn burn_chunk_gated_delta_rule(
     beta: Tensor<3>,
     chunk_size: usize,
     initial_state: Option<Tensor<4>>,
-) {
+) -> (Tensor<4>, Tensor<4>) {
     // query: (batch_size, seq_len, num_k_heads, k_head_dim)
     // key:   (batch_size, seq_len, num_k_heads, k_head_dim)
     // value: (batch_size, seq_len, num_v_heads, v_head_dim)
@@ -191,11 +191,11 @@ fn burn_chunk_gated_delta_rule(
 
     // (B, num_v_heads, num_chunks, chunk_size, k_head_dim) @ (B, num_v_heads, num_chunks, k_head_dim, chunk_size)
     // -> (B, num_v_heads, num_chunks, chunk_size, chunk_size)
-    let intra_chunk_attn = query.matmul(key.transpose()) * pairwise_decay;
+    let intra_chunk_attn = query.clone().matmul(key.clone().transpose()) * pairwise_decay;
 
     // (B, num_v_heads, num_chunks, chunk_size, k_head_dim) * (B, num_v_heads, num_chunks, chunk_size, 1)
     // -> (B, num_v_heads, num_chunks, chunk_size, k_head_dim)
-    let decayed_k_beta = k_beta * cum_decay.exp().unsqueeze_dim(4);
+    let decayed_k_beta = k_beta * cum_decay.clone().exp().unsqueeze_dim(4);
 
     // Build the inverse by forward substitution
 
@@ -217,5 +217,67 @@ fn burn_chunk_gated_delta_rule(
     let k_cumdecay = ut_system.matmul(decayed_k_beta);
 
     let mut last_recurrent_state =
-        initial_state.unwrap_or(Tensor::zeros(recurrent_state_shape, &device));
+        initial_state.unwrap_or_else(|| Tensor::zeros(recurrent_state_shape, &device));
+
+    let query = query * cum_decay.clone().exp().unsqueeze_dim(4);
+    let key = key
+        * (cum_decay.clone().slice(s![.., .., .., -1..]) - cum_decay.clone())
+            .exp()
+            .unsqueeze_dim(4);
+    let chunk_decay: Tensor<5> = cum_decay.slice(s![.., .., .., -1..]).exp().unsqueeze_dim(4);
+
+    let mut core_attn_out = vec![];
+
+    for i in 0..num_chunks {
+        // (B, num_v_heads, chunk_size, k_head_dim) @ (B, num_v_heads, k_head_dim, v_head_dim)
+        // -> (B, num_v_heads, chunk_size, v_head_dim)
+        // subtraction is between same shapes
+        let v_new = new_values
+            .clone()
+            .slice(s![.., .., i, .., ..])
+            .squeeze_dim(2)
+            - k_cumdecay
+                .clone()
+                .slice(s![.., .., i, .., ..])
+                .squeeze_dim(2)
+                .matmul(last_recurrent_state.clone());
+
+        // (B, num_v_heads, chunk_size, k_head_dim) @ (B, num_v_heads, k_head_dim, v_head_dim)
+        // -> (B, num_v_heads, chunk_size, v_head_dim)
+        let inter_chunk_attn = query
+            .clone()
+            .slice(s![.., .., i, .., ..])
+            .squeeze_dim(2)
+            .matmul(last_recurrent_state.clone());
+
+        // (B, num_v_heads, chunk_size, chunk_size) @ (B, num_v_heads, chunk_size, v_head_dim)
+        // -> (B, num_v_heads, chunk_size, v_head_dim)
+        // addition is between same shapes
+        let out = inter_chunk_attn
+            + intra_chunk_attn
+                .clone()
+                .slice(s![.., .., i, .., ..])
+                .squeeze_dim(2)
+                .matmul(v_new.clone());
+
+        core_attn_out.push(out);
+
+        last_recurrent_state = last_recurrent_state
+            * chunk_decay
+                .clone()
+                .slice(s![.., .., i, .., ..])
+                .squeeze_dim(2)
+            + key
+                .clone()
+                .slice(s![.., .., i, .., ..])
+                .squeeze_dim(2)
+                .transpose()
+                .matmul(v_new)
+    }
+
+    // (B, num_v_heads, chunk_size * num_chunks, v_head_dim)
+    let core_attn_out = Tensor::cat(core_attn_out, 2);
+    let core_attn_out = core_attn_out.slice(s![.., .., ..seq_len, ..]); // (B, num_v_heads, seq_len, v_head_dim)
+    let core_attn_out = core_attn_out.swap_dims(1, 2); // (B, seq_len, num_v_heads, v_head_dim)
+    (core_attn_out, last_recurrent_state)
 }
