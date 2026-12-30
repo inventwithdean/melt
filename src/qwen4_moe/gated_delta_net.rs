@@ -306,3 +306,94 @@ fn burn_chunk_gated_delta_rule(
     let core_attn_out = core_attn_out.swap_dims(1, 2); // (B, seq_len, num_v_heads, v_head_dim)
     (core_attn_out, last_recurrent_state)
 }
+
+fn burn_recurrent_gated_delta_rule(
+    query: Tensor<4>,
+    key: Tensor<4>,
+    value: Tensor<4>,
+    g: Tensor<3>,
+    beta: Tensor<3>,
+    initial_state: Option<Tensor<4>>,
+) -> (Tensor<4>, Tensor<4>) {
+    // query: (B, seq_len, num_k_heads, k_head_dim)
+    // key: (B, seq_len, num_k_heads, k_head_dim)
+    // value: (B, seq_len, num_v_heads, v_head_dim)
+    // g: (B, seq_len, num_v_heads)
+    // beta: (B, seq_len, num_v_heads)
+    let [batch_size, seq_len, num_k_heads, k_head_dim] = key.dims();
+    let [_, _, num_v_heads, v_head_dim] = value.dims();
+
+    // Grouped Value Attention factor
+    let n_rep = num_v_heads / num_k_heads;
+
+    // Convert query and key to (B, seq_len, num_v_heads, k_head_dim)
+    let (query, key) = if n_rep != 1 {
+        let query = query
+            .unsqueeze_dim::<5>(3) // (B, seq_len, num_k_heads, 1, k_head_dim)
+            .expand([batch_size, seq_len, num_k_heads, n_rep, k_head_dim])
+            .reshape([batch_size, seq_len, num_k_heads * n_rep, k_head_dim]);
+        let key = key
+            .unsqueeze_dim::<5>(3)
+            .expand([batch_size, seq_len, num_k_heads, n_rep, k_head_dim])
+            .reshape([batch_size, seq_len, num_k_heads * n_rep, k_head_dim]);
+        (query, key)
+    } else {
+        (query, key)
+    };
+
+    let query = query.swap_dims(1, 2); // (batch_size, num_v_heads, seq_len, k_head_dim)
+    let key = key.swap_dims(1, 2); // (batch_size, num_v_heads, seq_len, k_head_dim)
+    let value = value.swap_dims(1, 2); // (batch_size, num_v_heads, seq_len, v_head_dim)
+    let beta = beta.swap_dims(1, 2); // (batch_size, num_v_heads, seq_len)
+    let decay = g.swap_dims(1, 2); // (batch_size, num_v_heads, seq_len)
+
+    let query = l2norm(query, 1e-6);
+    let key = l2norm(key, 1e-6);
+
+    let scaling = (query.dims()[3] as f32).sqrt().recip();
+    let query = query * scaling;
+
+    let device = query.device();
+    // (B, num_v_heads, k_head_dim, v_head_dim)
+    let mut last_recurrent_state = if let Some(initial_state) = initial_state {
+        initial_state
+    } else {
+        Tensor::zeros([batch_size, num_v_heads, k_head_dim, v_head_dim], &device)
+    };
+
+    let mut core_attn_out = vec![];
+
+    for i in 0..seq_len {
+        // Get query, key, value vectors for current token
+        let q_t: Tensor<3> = query.clone().slice(s![.., .., i, ..]).squeeze_dim(2); // (B, num_v_heads, k_head_dim)
+        let k_t: Tensor<3> = key.clone().slice(s![.., .., i, ..]).squeeze_dim(2); // (B, num_v_heads, k_head_dim)
+        let v_t: Tensor<3> = value.clone().slice(s![.., .., i, ..]).exp().squeeze_dim(2); // (B, num_v_heads, v_head_dim)
+        // Get decay scalar for current token
+        let decay_t: Tensor<4> = decay.clone().slice(s![.., .., i]).unsqueeze_dim(3); // (B, num_v_heads, 1, 1)
+
+        last_recurrent_state = last_recurrent_state * decay_t;
+
+        let beta_t = beta.clone().slice(s![.., .., i]); // (B, num_v_heads, 1)
+        // (B, num_v_heads, k_head_dim, v_head_dim) summed along k_head_dim
+        // -> (B, num_v_heads, 1, v_head_dim)
+        let kv_mem: Tensor<3> = (last_recurrent_state.clone() * k_t.clone().unsqueeze_dim(3))
+            .sum_dim(2)
+            .squeeze_dim(2); // (B, num_v_heads, v_head_dim)
+        // (B, num_v_heads, v_head_dim)
+        let delta = (v_t - kv_mem) * beta_t;
+        // (B, num_v_heads, k_head_dim, 1) * (B, num_v_heads, 1, v_head_dim)
+        // -> (B, num_v_heads, k_head_dim, v_head_dim)
+        last_recurrent_state = last_recurrent_state + k_t.unsqueeze_dim(3) * delta.unsqueeze_dim(2);
+        // (B, num_v_heads, k_head_dim, v_head_dim) * (B, num_v_heads, k_head_dim, 1)
+        // -> (B, num_v_heads, k_head_dim, v_head_dim) summed along k_head_dim
+        // -> (B, num_v_heads, 1, v_head_dim)
+        let out: Tensor<3> = (last_recurrent_state.clone() * q_t.unsqueeze_dim(3))
+            .sum_dim(2)
+            .squeeze_dim(2); // (B, num_v_heads, v_head_dim)
+        core_attn_out.push(out);
+    }
+
+    let core_attn_out = Tensor::cat(core_attn_out, 1); // (B, seq_len * num_v_heads, v_head_dim)
+    let core_attn_out = core_attn_out.reshape([batch_size, seq_len, num_v_heads, v_head_dim]);
+    (core_attn_out, last_recurrent_state)
+}
