@@ -1,5 +1,6 @@
 use burn::{
     Tensor,
+    config::Config,
     module::{Module, Param},
     nn::{
         Linear, LinearConfig, PaddingConfig1d,
@@ -514,6 +515,7 @@ impl Qwen4MoeTextGatedDeltaNet {
     }
 }
 
+#[derive(Config, Debug)]
 pub struct Qwen4MoeTextGatedDeltaNetConfig {}
 
 impl Qwen4MoeTextGatedDeltaNetConfig {
