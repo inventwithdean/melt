@@ -18,6 +18,10 @@ pub struct TextConfig {
     pub linear_num_value_heads: usize,
     pub linear_value_head_dim: usize,
     pub rms_norm_eps: f32,
+    // Mixture of Experts
+    pub moe_intermediate_size: usize,
+    pub num_experts: usize,
+    pub num_experts_per_tok: usize,
     // Layers
     pub layer_types: Vec<LayerType>,
 }
