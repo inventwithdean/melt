@@ -1,9 +1,9 @@
 use burn::{
     Tensor,
     config::Config,
-    module::Module,
+    module::{Module, Param},
     nn::{Linear, LinearConfig},
-    tensor::{Device, activation::silu},
+    tensor::{Bool, Device, IndexingUpdateOp, Int, activation::silu, s},
 };
 
 use crate::qwen4_moe::config;
@@ -33,7 +33,7 @@ pub struct Qwen4MoeTextMLPConfig {
 }
 
 impl Qwen4MoeTextMLPConfig {
-    pub fn init(&self, config: config::TextConfig, device: &Device) -> Qwen4MoeTextMLP {
+    pub fn init(&self, config: &config::TextConfig, device: &Device) -> Qwen4MoeTextMLP {
         let hidden_size = config.hidden_size;
         let gate_proj = LinearConfig::new(hidden_size, self.intermediate_size)
             .with_bias(false)
@@ -49,6 +49,146 @@ impl Qwen4MoeTextMLPConfig {
             gate_proj,
             up_proj,
             down_proj,
+        }
+    }
+}
+
+#[derive(Module, Debug)]
+pub struct Qwen4MoeTextExperts {
+    gate_up_proj: Param<Tensor<3>>,
+    down_proj: Param<Tensor<3>>,
+    num_experts: usize,
+}
+
+impl Qwen4MoeTextExperts {
+    pub fn forward(
+        &self,
+        hidden_states: Tensor<2>,
+        top_k_index: Tensor<2, Int>,
+        top_k_weights: Tensor<2>,
+    ) -> Tensor<2> {
+        // hidden_states: (num_tokens, hidden_size)
+        // The indices of the experts corresponding to top_k scores
+        // top_k_index: (num_tokens, top_k)
+        // Actual top_k probability scores for each token
+        // top_k_weights: (num_tokens, top_k)
+
+        let [num_tokens, top_k] = top_k_index.dims();
+        let device = &hidden_states.device();
+        let dtype = hidden_states.dtype();
+
+        // (num_tokens * top_k)
+        let indices: Vec<i64> = top_k_index
+            .into_data()
+            .convert::<i64>()
+            .try_to_vec()
+            .unwrap();
+
+        // Stores token indices per expert
+        let mut token_buckets: Vec<Vec<i64>> = vec![Vec::new(); self.num_experts];
+        // Stores weight indices per expert
+        let mut weight_buckets: Vec<Vec<i64>> = vec![Vec::new(); self.num_experts];
+
+        for token_idx in 0..num_tokens {
+            for k in 0..top_k {
+                // index in indices
+                let flat_idx = token_idx * top_k + k;
+                let expert_idx = indices[flat_idx] as usize;
+                if expert_idx < self.num_experts {
+                    token_buckets[expert_idx].push(token_idx as i64);
+                    weight_buckets[expert_idx].push(flat_idx as i64);
+                }
+            }
+        }
+
+        // (num_tokens * top_k)
+        let flat_weights = top_k_weights.reshape([num_tokens * top_k]);
+        // (num_tokens, hidden_size)
+        let mut final_hidden_states = Tensor::zeros_like(&hidden_states);
+
+        for expert_idx in 0..self.num_experts {
+            if token_buckets[expert_idx].is_empty() {
+                continue;
+            }
+            // Get all token indices for this expert
+            let token_ids =
+                Tensor::<1, Int>::from_data(token_buckets[expert_idx].as_slice(), device);
+            // Get weight indices for the corresponding tokens
+            // these are flat indices meant to be used on flattened top_k_weights
+            let weight_ids =
+                Tensor::<1, Int>::from_data(weight_buckets[expert_idx].as_slice(), device);
+
+            // Gather tokens: (n_hits, hidden_size)
+            let current_state = hidden_states.clone().select(0, token_ids.clone());
+
+            // gate_up_proj's shape is (num_experts, 2 * moe_intermediate_size, hidden_size)
+            let gate_up_w: Tensor<2> = self
+                .gate_up_proj
+                .val()
+                .slice(s![expert_idx, .., ..])
+                .squeeze_dim(0)
+                .transpose(); // (hidden_size, 2 * moe_intermediate_size)
+
+            // (n_hits, hidden_size) @ (hidden_size, 2 * moe_intermediate_size)
+            // -> (n_hits, 2 * moe_intermediate_size)
+            // Both gate and up are (n_hits, moe_intermediate_size)
+            let [gate, up] = current_state
+                .matmul(gate_up_w)
+                .chunk(2, 1)
+                .try_into()
+                .unwrap();
+
+            let current_hidden = silu(gate) * up; // (n_hits, moe_intermediate_size)
+
+            let down_w: Tensor<2> = self
+                .down_proj
+                .val()
+                .slice(s![expert_idx, .., ..])
+                .squeeze_dim(0)
+                .transpose(); // (moe_intermediate_size, hidden_size)
+
+            // (n_hits, moe_intermediate_size) @ (moe_intermediate_size, hidden_size)
+            // -> (n_hits, hidden_size)
+            let current_hidden = current_hidden.matmul(down_w);
+
+            // (n_hits, 1)
+            let weights: Tensor<2> = flat_weights.clone().select(0, weight_ids).unsqueeze_dim(1);
+            // (n_hits, hidden_size)
+            let weighted = current_hidden * weights.cast(dtype);
+
+            // Add to final hidden states
+            final_hidden_states =
+                final_hidden_states.select_assign(0, token_ids, weighted, IndexingUpdateOp::Add);
+        }
+        final_hidden_states
+    }
+}
+
+#[derive(Config, Debug)]
+pub struct Qwen4MoeTextExpertsConfig {}
+
+impl Qwen4MoeTextExpertsConfig {
+    pub fn init(&self, config: &config::TextConfig, device: &Device) -> Qwen4MoeTextExperts {
+        let gate_up_proj = Param::from_tensor(Tensor::<3>::empty(
+            [
+                config.num_experts,
+                2 * config.moe_intermediate_size,
+                config.hidden_size,
+            ],
+            device,
+        ));
+        let down_proj = Param::from_tensor(Tensor::<3>::empty(
+            [
+                config.num_experts,
+                config.hidden_size,
+                config.moe_intermediate_size,
+            ],
+            device,
+        ));
+        Qwen4MoeTextExperts {
+            gate_up_proj,
+            down_proj,
+            num_experts: config.num_experts,
         }
     }
 }
