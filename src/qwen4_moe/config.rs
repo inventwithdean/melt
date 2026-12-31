@@ -8,13 +8,23 @@ pub enum LayerType {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct TextConfig {
-    layer_types: Vec<LayerType>,
+pub struct TextConfig {
+    pub head_dim: usize,
+    pub hidden_size: usize,
+    // Gated Delta Net
+    pub linear_conv_kernel_dim: usize,
+    pub linear_num_key_heads: usize,
+    pub linear_key_head_dim: usize,
+    pub linear_num_value_heads: usize,
+    pub linear_value_head_dim: usize,
+    pub rms_norm_eps: f32,
+    // Layers
+    pub layer_types: Vec<LayerType>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModelConfig {
-    text_config: TextConfig,
+    pub text_config: TextConfig,
 }
 
 impl ModelConfig {
