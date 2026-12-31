@@ -375,28 +375,41 @@ fn burn_recurrent_gated_delta_rule(
         // Get decay scalar for current token
         let decay_t: Tensor<4> = decay.clone().slice(s![.., .., i]).exp().unsqueeze_dim(3); // (B, num_v_heads, 1, 1)
 
+        // Fade out the memory matrix by decay factor
         last_recurrent_state = last_recurrent_state * decay_t;
 
+        // Get write strength for this token
         let beta_t = beta.clone().slice(s![.., .., i]); // (B, num_v_heads, 1)
-        // (B, num_v_heads, k_head_dim, v_head_dim) summed along k_head_dim
+
+        // Find out what the memory matrix predicts for current key
+        // (B, num_v_heads, 1, k_head_dim) @ (B, num_v_heads, k_head_dim, v_head_dim)
         // -> (B, num_v_heads, 1, v_head_dim)
-        let kv_mem: Tensor<3> = (last_recurrent_state.clone() * k_t.clone().unsqueeze_dim(3))
-            .sum_dim(2)
+        let kv_mem: Tensor<3> = k_t
+            .clone()
+            .unsqueeze_dim(2)
+            .matmul(last_recurrent_state.clone())
             .squeeze_dim(2); // (B, num_v_heads, v_head_dim)
+
+        // Compute the delta and scale it according to the write strength
         // (B, num_v_heads, v_head_dim)
         let delta = (v_t - kv_mem) * beta_t;
+
+        // Add the effective outer product to memory
         // (B, num_v_heads, k_head_dim, 1) * (B, num_v_heads, 1, v_head_dim)
         // -> (B, num_v_heads, k_head_dim, v_head_dim)
         last_recurrent_state = last_recurrent_state + k_t.unsqueeze_dim(3) * delta.unsqueeze_dim(2);
-        // (B, num_v_heads, k_head_dim, v_head_dim) * (B, num_v_heads, k_head_dim, 1)
-        // -> (B, num_v_heads, k_head_dim, v_head_dim) summed along k_head_dim
+
+        // Get attention output
+        // (B, num_v_heads, 1, k_head_dim) @ (B, num_v_heads, k_head_dim, v_head_dim)
         // -> (B, num_v_heads, 1, v_head_dim)
-        let out: Tensor<3> = (last_recurrent_state.clone() * q_t.unsqueeze_dim(3))
-            .sum_dim(2)
+        let out: Tensor<3> = q_t
+            .unsqueeze_dim(2)
+            .matmul(last_recurrent_state.clone())
             .squeeze_dim(2); // (B, num_v_heads, v_head_dim)
         core_attn_out.push(out);
     }
 
+    // Combine attention outputs
     let core_attn_out = Tensor::cat(core_attn_out, 1); // (B, seq_len * num_v_heads, v_head_dim)
     let core_attn_out = core_attn_out.reshape([batch_size, seq_len, num_v_heads, v_head_dim]);
     (core_attn_out, last_recurrent_state)
@@ -442,7 +455,7 @@ impl Qwen4MoeTextGatedDeltaNet {
         let mixed_qkv = mixed_qkv.transpose(); // (B, key_dim * 2 + value_dim, seq_len)
 
         let z = self.in_proj_z.forward(hidden_states.clone()); // (B, seq_len, value_dim)
-        let z = z.reshape([batch_size, seq_len, self.num_v_heads, self.v_head_dim]); // (B, seq_len, num_v_heads, head_v_dim)
+        let z = z.reshape([batch_size, seq_len, self.num_v_heads, self.v_head_dim]); // (B, seq_len, num_v_heads, v_head_dim)
 
         let b = self.in_proj_b.forward(hidden_states.clone()); // (B, seq_len, num_v_heads)
         let a = self.in_proj_a.forward(hidden_states); // (B, seq_len, num_v_heads)
