@@ -517,7 +517,7 @@ impl Qwen4MoeTextGatedDeltaNet {
 pub struct Qwen4MoeTextGatedDeltaNetConfig {}
 
 impl Qwen4MoeTextGatedDeltaNetConfig {
-    pub fn init(&self, config: config::TextConfig, device: &Device) -> Qwen4MoeTextGatedDeltaNet {
+    pub fn init(&self, config: &config::TextConfig, device: &Device) -> Qwen4MoeTextGatedDeltaNet {
         let hidden_size = config.hidden_size;
         let num_v_heads = config.linear_num_value_heads;
         let v_head_dim = config.linear_value_head_dim;
