@@ -1,16 +1,20 @@
 use burn::{
     Tensor,
-    nn::conv::Conv1d,
+    module::{Module, Param},
+    nn::{
+        Linear, LinearConfig, PaddingConfig1d,
+        conv::{Conv1d, Conv1dConfig},
+    },
     tensor::{
-        Bool,
-        activation::silu,
+        Bool, DType, Device, Distribution,
+        activation::{sigmoid, silu, softplus},
         module::conv1d,
         ops::{ConvOptions, PadMode},
         s,
     },
 };
 
-use crate::qwen4_moe::cache;
+use crate::qwen4_moe::{cache, config, helpers, rms};
 
 // conv_state are all zeros on the first run
 fn causal_conv1d_fn(
@@ -367,9 +371,9 @@ fn burn_recurrent_gated_delta_rule(
         // Get query, key, value vectors for current token
         let q_t: Tensor<3> = query.clone().slice(s![.., .., i, ..]).squeeze_dim(2); // (B, num_v_heads, k_head_dim)
         let k_t: Tensor<3> = key.clone().slice(s![.., .., i, ..]).squeeze_dim(2); // (B, num_v_heads, k_head_dim)
-        let v_t: Tensor<3> = value.clone().slice(s![.., .., i, ..]).exp().squeeze_dim(2); // (B, num_v_heads, v_head_dim)
+        let v_t: Tensor<3> = value.clone().slice(s![.., .., i, ..]).squeeze_dim(2); // (B, num_v_heads, v_head_dim)
         // Get decay scalar for current token
-        let decay_t: Tensor<4> = decay.clone().slice(s![.., .., i]).unsqueeze_dim(3); // (B, num_v_heads, 1, 1)
+        let decay_t: Tensor<4> = decay.clone().slice(s![.., .., i]).exp().unsqueeze_dim(3); // (B, num_v_heads, 1, 1)
 
         last_recurrent_state = last_recurrent_state * decay_t;
 
@@ -396,4 +400,171 @@ fn burn_recurrent_gated_delta_rule(
     let core_attn_out = Tensor::cat(core_attn_out, 1); // (B, seq_len * num_v_heads, v_head_dim)
     let core_attn_out = core_attn_out.reshape([batch_size, seq_len, num_v_heads, v_head_dim]);
     (core_attn_out, last_recurrent_state)
+}
+
+#[derive(Module, Debug)]
+pub struct Qwen4MoeTextGatedDeltaNet {
+    conv1d: Conv1d,
+    dt_bias: Param<Tensor<1>>,
+    #[allow(non_snake_case)]
+    A_log: Param<Tensor<1>>,
+    norm: rms::Qwen4MoeTextRMSNormGated,
+    out_proj: Linear,
+    in_proj_qkv: Linear,
+    in_proj_z: Linear,
+    in_proj_b: Linear,
+    in_proj_a: Linear,
+    // Constants
+    num_k_heads: usize,
+    num_v_heads: usize,
+    k_head_dim: usize,
+    v_head_dim: usize,
+}
+
+impl Qwen4MoeTextGatedDeltaNet {
+    pub fn forward(
+        &self,
+        hidden_states: Tensor<3>,
+        cache: &mut cache::GatedDeltaNetCache,
+        attention_mask: Option<Tensor<2, Bool>>,
+    ) -> Tensor<3> {
+        // hidden_states: (batch_size, seq_len, hidden_dim)
+        // attention_mask: (batch_size, seq_len) with true at tokens, false at padding tokens
+
+        let hidden_states = helpers::apply_mask_to_padding_states(hidden_states, attention_mask);
+        let [batch_size, seq_len, _] = hidden_states.dims();
+
+        // Calculate key and value dims
+        let key_dim = self.num_k_heads * self.k_head_dim;
+        let value_dim = self.num_v_heads * self.v_head_dim;
+
+        let mixed_qkv = self.in_proj_qkv.forward(hidden_states.clone()); // (B, seq_len, key_dim * 2 + value_dim)
+        let mixed_qkv = mixed_qkv.transpose(); // (B, key_dim * 2 + value_dim, seq_len)
+
+        let z = self.in_proj_z.forward(hidden_states.clone()); // (B, seq_len, value_dim)
+        let z = z.reshape([batch_size, seq_len, self.num_v_heads, self.v_head_dim]); // (B, seq_len, num_v_heads, head_v_dim)
+
+        let b = self.in_proj_b.forward(hidden_states.clone()); // (B, seq_len, num_v_heads)
+        let a = self.in_proj_a.forward(hidden_states); // (B, seq_len, num_v_heads)
+
+        // Mixes the tokens (by mixing their channels over a short local window) and updates conv_state in cache
+        let mixed_qkv = causal_conv1d_forward(&self.conv1d, mixed_qkv, cache); // (B, key_dim * 2 + value_dim, seq_len)
+        let mixed_qkv = mixed_qkv.transpose(); // (B, seq_len, key_dim * 2 + value_dim)
+
+        // query/key: (B, seq_len, key_dim)
+        // value: (B, seq_len, value_dim)
+        let [query, key, value] = mixed_qkv
+            .split_with_sizes(vec![key_dim, key_dim, value_dim], 2)
+            .try_into()
+            .unwrap();
+
+        // (B, seq_len, num_k_heads, k_head_dim)
+        let query = query.reshape([batch_size, seq_len, self.num_k_heads, self.k_head_dim]);
+        // (B, seq_len, num_k_heads, k_head_dim)
+        let key = key.reshape([batch_size, seq_len, self.num_k_heads, self.k_head_dim]);
+        // (B, seq_len, num_v_heads, v_head_dim)
+        let value = value.reshape([batch_size, seq_len, self.num_v_heads, self.v_head_dim]);
+
+        let beta = sigmoid(b); // (B, seq_len, num_v_heads)
+        // (B, seq_len, num_v_heads) + (1, 1, num_v_heads) -> (B, seq_len, num_v_heads)
+        // (1, 1, num_v_heads) * (B, seq_len, num_v_heads) -> (B, seq_len, num_v_heads)
+        let g = -self
+            .A_log
+            .val()
+            .cast(DType::F32)
+            .exp()
+            .unsqueeze_dims(&[0, 1])
+            * softplus(
+                a.cast(DType::F32) + self.dt_bias.val().cast(DType::F32).unsqueeze_dims(&[0, 1]),
+                1.0,
+            );
+        let g = g.cast(query.dtype()); // cast back
+
+        let recurrent_state = cache.recurrent_state.take();
+        let (core_attn_out, last_recurrent_state) = match (recurrent_state, seq_len) {
+            // Single token decode
+            (Some(state), 1) => {
+                burn_recurrent_gated_delta_rule(query, key, value, g, beta, Some(state))
+            }
+            // Prefill (state is None) or multi-token continuation (state is Some)
+            (state, _) => burn_chunk_gated_delta_rule(query, key, value, g, beta, 64, state),
+        };
+
+        cache.recurrent_state = Some(last_recurrent_state);
+        let num_rows = batch_size * seq_len * self.num_v_heads;
+        let core_attn_out = core_attn_out.reshape([num_rows, self.v_head_dim]);
+        let z = z.reshape([num_rows, self.v_head_dim]);
+
+        let core_attn_out = self.norm.forward(core_attn_out, z);
+        let core_attn_out = core_attn_out.reshape([batch_size, seq_len, value_dim]);
+        self.out_proj.forward(core_attn_out)
+    }
+}
+
+pub struct Qwen4MoeTextGatedDeltaNetConfig {}
+
+impl Qwen4MoeTextGatedDeltaNetConfig {
+    pub fn init(&self, config: config::TextConfig, device: &Device) -> Qwen4MoeTextGatedDeltaNet {
+        let hidden_size = config.hidden_size;
+        let num_v_heads = config.linear_num_value_heads;
+        let v_head_dim = config.linear_value_head_dim;
+        let num_k_heads = config.linear_num_key_heads;
+        let k_head_dim = config.linear_key_head_dim;
+        let key_dim = k_head_dim * num_k_heads;
+        let value_dim = v_head_dim * num_v_heads;
+        let conv_kernel_size = config.linear_conv_kernel_dim;
+        let layer_norm_epsilon = config.rms_norm_eps;
+
+        let conv_dim = key_dim * 2 + value_dim;
+        let conv1d = Conv1dConfig::new(conv_dim, conv_dim, conv_kernel_size)
+            .with_bias(false)
+            .with_groups(conv_dim)
+            .with_padding(PaddingConfig1d::Explicit(
+                conv_kernel_size - 1,
+                conv_kernel_size - 1,
+            ))
+            .init(device);
+        let dt_bias = Param::from_tensor(Tensor::<1>::ones([num_v_heads], device));
+
+        let dist = Distribution::Uniform(0.01, 16.0);
+        let a = Tensor::<1>::random([num_v_heads], dist, device);
+        let a_log = Param::from_tensor(a.log());
+        let norm = rms::Qwen4MoeTextRMSNormGatedConfig::new(v_head_dim)
+            .with_eps(layer_norm_epsilon)
+            .init(device);
+
+        let out_proj = LinearConfig::new(value_dim, hidden_size)
+            .with_bias(false)
+            .init(device);
+
+        let in_proj_qkv = LinearConfig::new(hidden_size, key_dim * 2 + value_dim)
+            .with_bias(false)
+            .init(device);
+
+        let in_proj_z: Linear = LinearConfig::new(hidden_size, value_dim)
+            .with_bias(false)
+            .init(device);
+        let in_proj_b = LinearConfig::new(hidden_size, num_v_heads)
+            .with_bias(false)
+            .init(device);
+        let in_proj_a = LinearConfig::new(hidden_size, num_v_heads)
+            .with_bias(false)
+            .init(device);
+
+        Qwen4MoeTextGatedDeltaNet {
+            conv1d,
+            dt_bias,
+            A_log: a_log,
+            norm,
+            out_proj,
+            in_proj_qkv,
+            in_proj_z,
+            in_proj_b,
+            in_proj_a,
+            num_k_heads,
+            num_v_heads,
+            k_head_dim,
+            v_head_dim,
+        }
+    }
 }
