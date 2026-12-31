@@ -6,14 +6,14 @@ use burn::{
 };
 
 #[derive(Module, Debug)]
-struct Qwen4MoeTextRMSNorm {
+pub struct Qwen4MoeTextRMSNorm {
     weight: Tensor<1>,
     eps: f32,
     group_size: Option<usize>,
 }
 
 impl Qwen4MoeTextRMSNorm {
-    fn forward<const D: usize>(&self, hidden_states: Tensor<D>) -> Tensor<D> {
+    pub fn forward<const D: usize>(&self, hidden_states: Tensor<D>) -> Tensor<D> {
         // hidden_states: (.., .., H)
         let input_dtype = hidden_states.dtype();
         let hidden_states = hidden_states.cast(DType::F32);
@@ -48,7 +48,7 @@ impl Qwen4MoeTextRMSNorm {
 }
 
 #[derive(Config, Debug)]
-struct Qwen4MoeTextRMSNormConfig {
+pub struct Qwen4MoeTextRMSNormConfig {
     hidden_size: usize,
     #[config(default = 1e-6)]
     eps: f32,
@@ -56,7 +56,7 @@ struct Qwen4MoeTextRMSNormConfig {
 }
 
 impl Qwen4MoeTextRMSNormConfig {
-    fn init(&self, device: &Device) -> Qwen4MoeTextRMSNorm {
+    pub fn init(&self, device: &Device) -> Qwen4MoeTextRMSNorm {
         if let Some(group_size) = self.group_size {
             // Make sure hidden_size is cleanly divisible into groups of group_size size
             assert_eq!(
@@ -78,13 +78,13 @@ impl Qwen4MoeTextRMSNormConfig {
 // both hidden_states and gate are 2D tensors
 // activation: sigmoid
 #[derive(Module, Debug)]
-struct Qwen4MoeTextRMSNormGated {
+pub struct Qwen4MoeTextRMSNormGated {
     weight: Tensor<1>,
     eps: f32,
 }
 
 impl Qwen4MoeTextRMSNormGated {
-    fn forward(&self, hidden_states: Tensor<2>, gate: Tensor<2>) -> Tensor<2> {
+    pub fn forward(&self, hidden_states: Tensor<2>, gate: Tensor<2>) -> Tensor<2> {
         let input_dtype = hidden_states.dtype();
         let hidden_states = hidden_states.cast(DType::F32);
         // root mean square
@@ -98,14 +98,14 @@ impl Qwen4MoeTextRMSNormGated {
 }
 
 #[derive(Config, Debug)]
-struct Qwen4MoeTextRMSNormGatedConfig {
+pub struct Qwen4MoeTextRMSNormGatedConfig {
     hidden_size: usize,
     #[config(default = 1e-6)]
     eps: f32,
 }
 
 impl Qwen4MoeTextRMSNormGatedConfig {
-    fn init(&self, device: &Device) -> Qwen4MoeTextRMSNormGated {
+    pub fn init(&self, device: &Device) -> Qwen4MoeTextRMSNormGated {
         let weight = Tensor::<1>::ones([self.hidden_size], device);
         Qwen4MoeTextRMSNormGated {
             weight,
