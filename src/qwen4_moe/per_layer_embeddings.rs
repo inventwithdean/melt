@@ -2,11 +2,21 @@ use burn::{
     Tensor,
     config::Config,
     module::Module,
-    nn::{Embedding, EmbeddingConfig},
-    tensor::{Device, Int, s},
+    nn::{
+        Embedding, EmbeddingConfig, Linear, LinearConfig,
+        conv::{Conv1d, Conv1dConfig},
+    },
+    tensor::{
+        Bool, Device, Int,
+        activation::{sigmoid, silu},
+        s,
+    },
 };
 
-use crate::qwen4_moe::{cache, config};
+use crate::qwen4_moe::{
+    cache, config, helpers,
+    rms::{self, Qwen4MoeTextRMSNormConfig},
+};
 
 const SPLITMIX_GAMMA: u64 = 0x9E3779B97F4A7C15;
 const SPLITMIX_M1: u64 = 0xBF58476D1CE4E5B9;
@@ -167,11 +177,12 @@ impl Qwen4MoeTextNGramEmbedding {
         cache.ple_caches[self.ple_layer_idx].ngram_context =
             Some(token_history.clone().slice(s![.., seq_len..]));
 
+        // runs for  0, 1 and 2 (ngram_size is 3)
         let shifted_tokens: Vec<Tensor<2, Int>> = (0..self.ngram_size)
             .map(|shift| self.shift_right_ignore_eos(token_history.clone(), shift))
             .collect();
 
-        // will run for 2 and 3 (ngram_size is 3), as this model only has bigrams and trigrams
+        // runs for 2 and 3 (ngram_size + 1 = 4), as this model only has bigrams and trigrams
         let blocks: Vec<Tensor<3, Int>> = (2..self.ngram_size + 1)
             .map(|ngram| {
                 let start_idx = (ngram - 2) * self.heads_per_ngram;
@@ -209,8 +220,6 @@ impl Qwen4MoeTextNGramEmbedding {
 #[derive(Config, Debug)]
 pub struct Qwen4MoeTextNGramEmbeddingConfig {
     embedding_dim: usize,
-    layer_idx: usize,
-    #[config(default = 0)]
     ple_layer_index: usize,
 }
 
@@ -266,6 +275,143 @@ impl Qwen4MoeTextNGramEmbeddingConfig {
             ple_layer_idx: self.ple_layer_index,
             context_len,
             eos_token_id: eos_token_id as i64,
+        }
+    }
+}
+
+#[derive(Module, Debug)]
+pub struct Qwen4MoeTextPLELayer {
+    ple_embedding: Qwen4MoeTextNGramEmbedding,
+    key_proj: Linear,
+    value_proj: Linear,
+    norm_key: rms::Qwen4MoeTextRMSNorm,
+    norm_query: rms::Qwen4MoeTextRMSNorm,
+    norm_conv: rms::Qwen4MoeTextRMSNorm,
+    conv1d: Conv1d,
+    // Constants
+    hc_count: usize,
+    hidden_size: usize,
+    ple_layer_idx: usize,
+    short_conv_state_len: usize,
+}
+
+impl Qwen4MoeTextPLELayer {
+    fn short_conv(&self, hidden_states: Tensor<3>, cache: &mut cache::ModelCache) -> Tensor<3> {
+        // hidden_states: (batch_size, seq_len, hidden_dim)
+
+        let [batch_size, seq_len, hidden_dim] = hidden_states.dims();
+
+        let hidden_states = hidden_states.transpose(); // (batch_size, hidden_dim, seq_len)
+
+        let device = &hidden_states.device();
+
+        // (batch_size, hidden_dim, short_conv_state_len)
+        let previous_ctx = cache.ple_caches[self.ple_layer_idx]
+            .conv_state
+            .take()
+            .unwrap_or_else(|| {
+                Tensor::zeros([batch_size, hidden_dim, self.short_conv_state_len], device)
+            });
+
+        let hidden_states = Tensor::cat(vec![previous_ctx, hidden_states], 2); // (batch_size, hidden_dim, seq_len + short_conv_state_len)
+
+        // update the cache with pre-conv activations
+        cache.ple_caches[self.ple_layer_idx].conv_state =
+            Some(hidden_states.clone().slice(s![.., .., seq_len..]));
+
+        silu(self.conv1d.forward(hidden_states)).transpose() // (batch_size, seq_len, hidden_dim)
+    }
+    pub fn forward(
+        &self,
+        hidden_states: Tensor<3>,
+        input_ids: Tensor<2, Int>,
+        cache: &mut cache::ModelCache,
+        conv_mask: Option<Tensor<2, Bool>>,
+    ) -> Tensor<3> {
+        let [batch_size, seq_len, _] = hidden_states.dims();
+        let embeddings = self.ple_embedding.forward(input_ids, cache); //(batch_size, seq_len, embedding_dim)
+        let key_normed = self
+            .norm_key
+            .forward(self.key_proj.forward(embeddings.clone()))
+            .reshape([batch_size, seq_len, self.hc_count, self.hidden_size]);
+        let value = self.value_proj.forward(embeddings);
+        let query_normed = self.norm_query.forward(hidden_states).reshape([
+            batch_size,
+            seq_len,
+            self.hc_count,
+            self.hidden_size,
+        ]);
+        let gate = (key_normed * query_normed).sum_dim(3) / (self.hidden_size as f32).sqrt();
+        let gate = gate.clone().abs().clamp_min(1e-6).sqrt() * gate.sign();
+        let gated_value = sigmoid(gate) * value.unsqueeze_dim(2); // (batch_size, seq_len, hc_count, hidden_size)
+        let mut gated_value =
+            gated_value.reshape([batch_size, seq_len, self.hc_count * self.hidden_size]);
+        let mut gated_value_normed = self.norm_conv.forward(gated_value.clone()); // (batch_size, seq_len, hc_count * hidden_size)
+
+        if let Some(mask) = conv_mask {
+            gated_value = helpers::apply_mask_to_padding_states(gated_value, Some(mask.clone()));
+            gated_value_normed =
+                helpers::apply_mask_to_padding_states(gated_value_normed, Some(mask));
+        }
+        let output = gated_value + self.short_conv(gated_value_normed, cache);
+        output
+    }
+}
+
+#[derive(Config, Debug)]
+pub struct Qwen4MoeTextPLELayerConfig {
+    ple_layer_index: usize,
+}
+
+impl Qwen4MoeTextPLELayerConfig {
+    pub fn init(&self, config: &config::TextConfig, device: &Device) -> Qwen4MoeTextPLELayer {
+        let hidden_size = config.hidden_size;
+        let hc_count = config.hc_count;
+        let ple_embed_dim = config.ple_embed_dim;
+        let hc_hidden_size = hidden_size * hc_count;
+        let ple_embedding =
+            Qwen4MoeTextNGramEmbeddingConfig::new(ple_embed_dim, self.ple_layer_index)
+                .init(config, device);
+        let conv_kernel_size = config.ple_conv_kernel_size;
+        let conv_dilation = config.ngram_size;
+        let short_conv_state_len = (conv_kernel_size - 1) * conv_dilation;
+        let key_proj = LinearConfig::new(ple_embed_dim, hc_hidden_size)
+            .with_bias(false)
+            .init(device);
+        let value_proj = LinearConfig::new(ple_embed_dim, hidden_size)
+            .with_bias(false)
+            .init(device);
+        let norm_key = Qwen4MoeTextRMSNormConfig::new(hc_hidden_size)
+            .with_group_size(Some(hidden_size))
+            .with_eps(config.rms_norm_eps)
+            .init(device);
+        let norm_query = Qwen4MoeTextRMSNormConfig::new(hc_hidden_size)
+            .with_group_size(Some(hidden_size))
+            .with_eps(config.rms_norm_eps)
+            .init(device);
+        let norm_conv = Qwen4MoeTextRMSNormConfig::new(hc_hidden_size)
+            .with_group_size(Some(hidden_size))
+            .with_eps(config.rms_norm_eps)
+            .init(device);
+
+        let conv1d = Conv1dConfig::new(hc_hidden_size, hc_hidden_size, conv_kernel_size)
+            .with_groups(hc_hidden_size)
+            .with_dilation(conv_dilation)
+            .with_bias(false)
+            .init(device);
+
+        Qwen4MoeTextPLELayer {
+            ple_embedding,
+            key_proj,
+            value_proj,
+            norm_key,
+            norm_query,
+            norm_conv,
+            conv1d,
+            hc_count,
+            hidden_size,
+            ple_layer_idx: self.ple_layer_index,
+            short_conv_state_len,
         }
     }
 }
