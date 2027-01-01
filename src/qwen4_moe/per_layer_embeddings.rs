@@ -1,7 +1,12 @@
 use burn::{
     Tensor,
-    tensor::{Device, Int},
+    config::Config,
+    module::Module,
+    nn::{Embedding, EmbeddingConfig},
+    tensor::{Device, Int, s},
 };
+
+use crate::qwen4_moe::config;
 
 const SPLITMIX_GAMMA: u64 = 0x9E3779B97F4A7C15;
 const SPLITMIX_M1: u64 = 0xBF58476D1CE4E5B9;
@@ -62,4 +67,152 @@ fn find_nth_prime_after(start: usize, count: usize) -> usize {
         }
     }
     prime
+}
+
+#[derive(Module, Debug)]
+pub struct Qwen4MoeTextNGramEmbedding {
+    ngram_embedding: Embedding,
+    #[module(skip)]
+    layer_multipliers: Tensor<1, Int>,
+    #[module(skip)]
+    ngram_heads_vocab_sizes: Tensor<1, Int>,
+    #[module(skip)]
+    ngram_heads_offsets: Tensor<1, Int>,
+    ngram_size: usize,
+    heads_per_ngram: usize,
+    layer_idx: usize,
+    context_len: usize,
+    eos_token_id: i64,
+}
+
+impl Qwen4MoeTextNGramEmbedding {
+    fn shift_right_ignore_eos(&self, token_ids: Tensor<2, Int>, shift: usize) -> Tensor<2, Int> {
+        // token_ids: (batch_size, seq_len)
+        // e.g. [A, B, EOS, C, D] and shift = 2 (what was the token 2 steps before you)
+        if shift == 0 {
+            return token_ids;
+        }
+
+        let [batch_size, seq_len] = token_ids.dims();
+        let device = &token_ids.device();
+        let positions = Tensor::arange(0..seq_len, device);
+
+        // get EOS indices, everything else set to -1
+        // [-1, -1, 2, -1, -1]
+        let eos_positions = positions
+            .clone()
+            .unsqueeze_dim::<2>(0) // (1, seq_len)
+            .mask_fill(token_ids.clone().not_equal_scalar(self.eos_token_id), -1); // (batch_size, seq_len)
+
+        // latest EOS index at or before t
+        // [-1, -1, 2, 2, 2]
+        let previous_eos_inclusive = eos_positions.cummax(1); // (batch_size, seq_len)
+
+        // latest EOS index strictly before t
+        // [-1, -1, -1, 2, 2]
+        let previous_eos = Tensor::cat(
+            vec![
+                Tensor::full([batch_size, 1], -1, device), // (batch_size, 1)
+                previous_eos_inclusive.slice(s![.., ..-1]), // (batch_size, seq_len - 1)
+            ],
+            1,
+        ); // (batch_size, seq_len)
+        // index where the current segment began
+        // [0, 0, 0, 3, 3]
+        let segment_start = previous_eos + 1;
+
+        // how many tokens into the current segment are we
+        // [0, 1, 2, 0, 1]
+        // (1, seq_len) - (batch_size, seq_len) -> (batch_size, seq_len)
+        let position_in_segment = positions.clone().unsqueeze_dim(0) - segment_start;
+
+        // the index we need to copy from
+        // [-2, -1, 0, 1, 2]
+        let source_positions = positions - shift as i64; // (seq_len)
+
+        // [0, 0, 0, 1, 2] expanded to (batch_size, seq_len)
+        let gather_positions = source_positions
+            .clone()
+            .clamp_min(0)
+            .unsqueeze_dim::<2>(0) // (1, seq_len)
+            .expand([batch_size, seq_len]);
+
+        // indexing [A, B, EOS, C, D] at [0, 0, 0, 1, 2] -> [A, A, A, B, EOS]
+        let shifted = token_ids.gather(1, gather_positions);
+        // position_in_segment >= 2: [false, false, true, false, false]
+        // source_positions >= 0: [false, false, true, true, true]
+        // &: [false, false, true, false, false] (only index 2 is allowed to keep its token)
+        // (batch_size, seq_len) & (1, seq_len) -> (batch_size, seq_len)
+        let valid = (position_in_segment.greater_equal_scalar(shift as i64))
+            & (source_positions.unsqueeze_dim(0).greater_equal_scalar(0));
+        // [A, A, A, B, EOS] with invalid slots masked: [EOS, EOS, A, EOS, EOS]
+        shifted.mask_fill(valid.bool_not(), self.eos_token_id as i64)
+    }
+}
+
+#[derive(Config, Debug)]
+pub struct Qwen4MoeTextNGramEmbeddingConfig {
+    embedding_dim: usize,
+    layer_idx: usize,
+    #[config(default = 0)]
+    ple_layer_index: usize,
+}
+
+impl Qwen4MoeTextNGramEmbeddingConfig {
+    pub fn init(&self, config: &config::TextConfig, device: &Device) -> Qwen4MoeTextNGramEmbedding {
+        let ngram_size = config.ngram_size; // 3 for this model
+        let context_len = ngram_size - 1; // 2
+
+        let heads_per_ngram = config.heads_per_ngram; // 8 for this model
+        let ngram_heads = (ngram_size - 1) * heads_per_ngram; // 16
+
+        let unigram_vocab_size = config.vocab_size; // 248320 for this model
+        let ngram_vocab_size_base = config.ngram_vocab_size_base; // 10_000_000
+        let head_dim_per_ngram = self.embedding_dim / ngram_heads;
+
+        let seed = config.seed;
+        let eos_token_id = config.eos_token_id; // 248044 for this model
+
+        let mut head_vocab_sizes = vec![];
+        let mut head_offsets = vec![];
+        let mut total_vocab_size = 0;
+
+        for head_idx in 0..ngram_heads {
+            // This model only has 1 PLE layer, so ple_layer_index is 0, and global_head_idx is same has head_idx
+            let global_head_idx = self.ple_layer_index * ngram_heads + head_idx;
+            let size = find_nth_prime_after(ngram_vocab_size_base - 1, global_head_idx + 1);
+            head_vocab_sizes.push(size);
+            head_offsets.push(total_vocab_size);
+            total_vocab_size += size;
+        }
+
+        let layer_multipliers = build_layer_multipliers(
+            unigram_vocab_size,
+            ngram_size,
+            self.ple_layer_index,
+            seed,
+            device,
+        );
+
+        let ngram_heads_vocab_sizes: Tensor<1, Int> =
+            Tensor::from_data(head_vocab_sizes.as_slice(), device);
+        let ngram_heads_offsets = Tensor::<1, Int>::from_data(head_offsets.as_slice(), device);
+        let ngram_vocab_divisor = config.make_ngram_vocab_size_divisible_by;
+        let padded_vocab_size =
+            total_vocab_size.div_ceil(ngram_vocab_divisor) * ngram_vocab_divisor;
+        let ngram_embedding =
+            EmbeddingConfig::new(padded_vocab_size, head_dim_per_ngram).init(device);
+
+        Qwen4MoeTextNGramEmbedding {
+            ngram_embedding,
+            layer_multipliers,
+            ngram_heads_vocab_sizes,
+            ngram_heads_offsets,
+            ngram_size,
+            heads_per_ngram,
+            layer_idx: self.layer_idx,
+            context_len,
+            eos_token_id: eos_token_id as i64,
+        }
+    }
 }
