@@ -6,7 +6,7 @@ use burn::{
     tensor::{Device, Int, s},
 };
 
-use crate::qwen4_moe::config;
+use crate::qwen4_moe::{cache, config};
 
 const SPLITMIX_GAMMA: u64 = 0x9E3779B97F4A7C15;
 const SPLITMIX_M1: u64 = 0xBF58476D1CE4E5B9;
@@ -25,19 +25,17 @@ fn build_layer_multipliers(
     ngram_size: usize,
     ple_layer_index: usize,
     seed: i64,
-    device: &Device,
-) -> Tensor<1, Int> {
+) -> Vec<i64> {
     let max_long = i64::MAX as u64;
     let multiplier_max = max_long / unigram_vocab_size.max(1) as u64;
     let half_bound = (multiplier_max / 2).max(1);
     let base_seed = (seed as u64).wrapping_add(PRIME_1.wrapping_mul(ple_layer_index as u64));
-    let multipliers: Vec<i64> = (0..ngram_size)
+    (0..ngram_size)
         .map(|index| {
             let value = base_seed.wrapping_add(SPLITMIX_GAMMA.wrapping_mul(index as u64 + 1));
             (2 * (splitmix64(value) % half_bound) + 1) as i64
         })
-        .collect();
-    Tensor::<1, Int>::from_data(multipliers.as_slice(), device)
+        .collect()
 }
 
 fn is_prime(value: usize) -> bool {
@@ -72,15 +70,14 @@ fn find_nth_prime_after(start: usize, count: usize) -> usize {
 #[derive(Module, Debug)]
 pub struct Qwen4MoeTextNGramEmbedding {
     ngram_embedding: Embedding,
-    #[module(skip)]
-    layer_multipliers: Tensor<1, Int>,
-    #[module(skip)]
+    layer_multipliers: Vec<i64>,
     ngram_heads_vocab_sizes: Tensor<1, Int>,
-    #[module(skip)]
     ngram_heads_offsets: Tensor<1, Int>,
     ngram_size: usize,
+    ngram_heads: usize,
+    embedding_dim: usize,
     heads_per_ngram: usize,
-    layer_idx: usize,
+    ple_layer_idx: usize,
     context_len: usize,
     eos_token_id: i64,
 }
@@ -148,6 +145,65 @@ impl Qwen4MoeTextNGramEmbedding {
         // [A, A, A, B, EOS] with invalid slots masked: [EOS, EOS, A, EOS, EOS]
         shifted.mask_fill(valid.bool_not(), self.eos_token_id as i64)
     }
+
+    pub fn forward(&self, input_ids: Tensor<2, Int>, cache: &mut cache::ModelCache) -> Tensor<3> {
+        // inputs_ids: (batch_size, seq_len)
+
+        let device = &input_ids.device();
+        let [batch_size, seq_len] = input_ids.dims();
+
+        // (batch_size, context_len)
+        let previous_ctx = cache.ple_caches[self.ple_layer_idx]
+            .ngram_context
+            .take()
+            .unwrap_or_else(|| {
+                Tensor::full([batch_size, self.context_len], self.eos_token_id, device)
+            });
+
+        // (batch_size, context_len + seq_len)
+        let token_history = Tensor::cat(vec![previous_ctx, input_ids], 1);
+
+        // Update the cache
+        cache.ple_caches[self.ple_layer_idx].ngram_context =
+            Some(token_history.clone().slice(s![.., seq_len..]));
+
+        let shifted_tokens: Vec<Tensor<2, Int>> = (0..self.ngram_size)
+            .map(|shift| self.shift_right_ignore_eos(token_history.clone(), shift))
+            .collect();
+
+        // will run for 2 and 3 (ngram_size is 3), as this model only has bigrams and trigrams
+        let blocks: Vec<Tensor<3, Int>> = (2..self.ngram_size + 1)
+            .map(|ngram| {
+                let start_idx = (ngram - 2) * self.heads_per_ngram;
+                let end_idx = start_idx + self.heads_per_ngram;
+                // (batch_size, context_len + seq_len) * ()
+                let mut mixed_ids = shifted_tokens[0].clone() * self.layer_multipliers[0];
+                for position in 1..ngram {
+                    mixed_ids = mixed_ids.bitwise_xor(
+                        shifted_tokens[position].clone() * self.layer_multipliers[position],
+                    )
+                }
+                let head_vocab_sizes = self
+                    .ngram_heads_vocab_sizes
+                    .clone()
+                    .slice(s![start_idx..end_idx]);
+                let head_offsets = self
+                    .ngram_heads_offsets
+                    .clone()
+                    .slice(s![start_idx..end_idx]);
+                let ngram_ids = mixed_ids
+                    .unsqueeze_dim::<3>(2)
+                    .remainder(head_vocab_sizes.unsqueeze_dims::<3>(&[0, 1]));
+                ngram_ids + head_offsets.unsqueeze_dims(&[0, 1])
+            })
+            .collect();
+
+        let ngram_ids = Tensor::cat(blocks, 2).slice(s![.., self.context_len.., ..]);
+        let ngram_ids = ngram_ids.reshape([batch_size * seq_len, self.ngram_heads]);
+        self.ngram_embedding
+            .forward(ngram_ids) // (batch_size * seq_len, n_gram_heads, head_dim)
+            .reshape([batch_size, seq_len, self.embedding_dim]) // (batch_size, seq_len, n_gram_heads * head_dim)
+    }
 }
 
 #[derive(Config, Debug)]
@@ -186,13 +242,8 @@ impl Qwen4MoeTextNGramEmbeddingConfig {
             total_vocab_size += size;
         }
 
-        let layer_multipliers = build_layer_multipliers(
-            unigram_vocab_size,
-            ngram_size,
-            self.ple_layer_index,
-            seed,
-            device,
-        );
+        let layer_multipliers =
+            build_layer_multipliers(unigram_vocab_size, ngram_size, self.ple_layer_index, seed);
 
         let ngram_heads_vocab_sizes: Tensor<1, Int> =
             Tensor::from_data(head_vocab_sizes.as_slice(), device);
@@ -209,8 +260,10 @@ impl Qwen4MoeTextNGramEmbeddingConfig {
             ngram_heads_vocab_sizes,
             ngram_heads_offsets,
             ngram_size,
+            ngram_heads,
+            embedding_dim: self.embedding_dim,
             heads_per_ngram,
-            layer_idx: self.layer_idx,
+            ple_layer_idx: self.ple_layer_index,
             context_len,
             eos_token_id: eos_token_id as i64,
         }
