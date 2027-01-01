@@ -22,6 +22,7 @@ pub struct TextConfig {
     pub moe_intermediate_size: usize,
     pub num_experts: usize,
     pub num_experts_per_tok: usize,
+    pub shared_expert_intermediate_size: usize,
     // Layers
     pub layer_types: Vec<LayerType>,
 }
