@@ -1,4 +1,4 @@
-use burn::Tensor;
+use burn::{Tensor, tensor::Int};
 
 use crate::qwen4_moe::config;
 
@@ -20,17 +20,24 @@ pub struct QwenSparseAttentionCache {
     pub values: Option<Tensor<4>>,
 }
 
+// Cache for Per-Layer Embeddings
+pub struct PerLayerEmbeddingCache {
+    pub conv_state: Option<Tensor<3>>,
+    pub ngram_context: Option<Tensor<2, Int>>,
+}
+
 pub enum LayerCache {
     GatedDeltaNet(GatedDeltaNetCache),
     QwenSparseAttention(QwenSparseAttentionCache),
 }
 
 pub struct ModelCache {
-    layers: Vec<LayerCache>,
+    pub layers: Vec<LayerCache>,
+    pub ple_caches: Vec<PerLayerEmbeddingCache>,
 }
 
 impl ModelCache {
-    pub fn new(layer_types: &Vec<config::LayerType>) -> Self {
+    pub fn new(layer_types: &[config::LayerType], num_ple_layers: usize) -> Self {
         let layers = layer_types
             .iter()
             .map(|t| match t {
@@ -48,6 +55,12 @@ impl ModelCache {
                 }
             })
             .collect();
-        Self { layers }
+        let ple_caches = (0..num_ple_layers)
+            .map(|_| PerLayerEmbeddingCache {
+                conv_state: None,
+                ngram_context: None,
+            })
+            .collect();
+        Self { layers, ple_caches }
     }
 }
