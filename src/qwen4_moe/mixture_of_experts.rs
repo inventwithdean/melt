@@ -3,7 +3,11 @@ use burn::{
     config::Config,
     module::{Module, Param},
     nn::{Linear, LinearConfig},
-    tensor::{Bool, Device, IndexingUpdateOp, Int, activation::silu, s},
+    tensor::{
+        Bool, DType, Device, IndexingUpdateOp, Int,
+        activation::{silu, softmax},
+        s,
+    },
 };
 
 use crate::qwen4_moe::config;
@@ -190,5 +194,46 @@ impl Qwen4MoeTextExpertsConfig {
             down_proj,
             num_experts: config.num_experts,
         }
+    }
+}
+
+#[derive(Module, Debug)]
+pub struct Qwen4MoeTextTopKRouter {
+    // (num_experts, hidden_size)
+    weight: Param<Tensor<2>>,
+    top_k: usize,
+}
+
+impl Qwen4MoeTextTopKRouter {
+    pub fn forward(&self, hidden_states: Tensor<2>) -> (Tensor<2>, Tensor<2>, Tensor<2, Int>) {
+        // hidden_states: (num_tokens, hidden_size)
+
+        let dtype = hidden_states.dtype();
+        // (num_tokens, hidden_size) @ (hidden_size, num_experts)
+        // -> (num_tokens, num_experts)
+        let router_logits = hidden_states.matmul(self.weight.val().transpose());
+        // softmax in FP32
+        let router_probs = softmax(router_logits.clone().cast(DType::F32), 1); // (num_tokens, num_experts)
+        // Both are (num_tokens, top_k)
+        let (router_top_value, router_indices) = router_probs.topk_with_indices(self.top_k, 1);
+        // Normalize again along the selected experts
+        let router_scores = router_top_value.clone() / router_top_value.sum_dim(1);
+        let router_scores = router_scores.cast(dtype); // cast back
+
+        (router_logits, router_scores, router_indices)
+    }
+}
+
+#[derive(Config, Debug)]
+pub struct Qwen4MoeTextTopKRouterConfig {}
+
+impl Qwen4MoeTextTopKRouterConfig {
+    pub fn init(&self, config: &config::TextConfig, device: &Device) -> Qwen4MoeTextTopKRouter {
+        let top_k = config.num_experts_per_tok;
+        let weight = Param::from_tensor(Tensor::zeros(
+            [config.num_experts, config.hidden_size],
+            device,
+        ));
+        Qwen4MoeTextTopKRouter { weight, top_k }
     }
 }
