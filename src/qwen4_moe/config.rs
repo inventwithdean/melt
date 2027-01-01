@@ -35,6 +35,11 @@ pub struct TextConfig {
     pub make_ngram_vocab_size_divisible_by: usize,
     pub eos_token_id: usize,
     pub ple_layer_ids: Vec<usize>,
+    pub ple_conv_kernel_size: usize,
+    pub ple_embed_dim: usize,
+    // Hyper Connections
+    pub hc_count: usize,
+    pub hc_lowrank: usize,
     #[serde(default = "default_seed")]
     pub seed: i64,
     // Layers
