@@ -7,10 +7,15 @@ pub enum LayerType {
     FullAttention,
 }
 
+fn default_seed() -> i64 {
+    1234
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct TextConfig {
     pub head_dim: usize,
     pub hidden_size: usize,
+    pub vocab_size: usize,
     // Gated Delta Net
     pub linear_conv_kernel_dim: usize,
     pub linear_num_key_heads: usize,
@@ -23,6 +28,14 @@ pub struct TextConfig {
     pub num_experts: usize,
     pub num_experts_per_tok: usize,
     pub shared_expert_intermediate_size: usize,
+    // Per-Layer Embeddings
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    pub ngram_vocab_size_base: usize,
+    pub make_ngram_vocab_size_divisible_by: usize,
+    pub eos_token_id: usize,
+    #[serde(default = "default_seed")]
+    pub seed: i64,
     // Layers
     pub layer_types: Vec<LayerType>,
 }
