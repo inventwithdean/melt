@@ -5,7 +5,7 @@ use burn::{
     nn::{Linear, LinearConfig},
     tensor::{
         Bool, DType, Device, IndexingUpdateOp, Int,
-        activation::{silu, softmax},
+        activation::{sigmoid, silu, softmax},
         s,
     },
 };
@@ -235,5 +235,63 @@ impl Qwen4MoeTextTopKRouterConfig {
             device,
         ));
         Qwen4MoeTextTopKRouter { weight, top_k }
+    }
+}
+
+#[derive(Module, Debug)]
+pub struct Qwen4MoeTextSparseMoeBlock {
+    gate: Qwen4MoeTextTopKRouter,
+    experts: Qwen4MoeTextExperts,
+    shared_expert: Qwen4MoeTextMLP,
+    shared_expert_gate: Linear,
+}
+
+impl Qwen4MoeTextSparseMoeBlock {
+    pub fn forward(&self, hidden_states: Tensor<3>) -> Tensor<3> {
+        // hidden_states: (batch_size, seq_len, hidden_size)
+        let [batch_size, seq_len, hidden_size] = hidden_states.dims();
+
+        let shared_expert_output = self
+            .shared_expert
+            .forward(hidden_states.clone())
+            .reshape([batch_size * seq_len, hidden_size]); // (num_tokens, hidden_size)
+
+        let hidden_states_reshaped = hidden_states.reshape([batch_size * seq_len, hidden_size]); // (num_tokens, hidden_size)
+        let (_, routing_weights, selected_experts) =
+            self.gate.forward(hidden_states_reshaped.clone());
+        let expert_output = self.experts.forward(
+            hidden_states_reshaped.clone(),
+            selected_experts,
+            routing_weights,
+        );
+
+        // (num_tokens, hidden_size)
+        let shared_expert_output =
+            sigmoid(self.shared_expert_gate.forward(hidden_states_reshaped)) * shared_expert_output;
+
+        let expert_output = expert_output + shared_expert_output;
+        expert_output.reshape([batch_size, seq_len, hidden_size])
+    }
+}
+
+#[derive(Config, Debug)]
+pub struct Qwen4MoeTextSparseMoeBlockConfig {}
+
+impl Qwen4MoeTextSparseMoeBlockConfig {
+    pub fn init(&self, config: &config::TextConfig, device: &Device) -> Qwen4MoeTextSparseMoeBlock {
+        let gate = Qwen4MoeTextTopKRouterConfig::new().init(config, device);
+        let experts = Qwen4MoeTextExpertsConfig::new().init(config, device);
+        let shared_expert =
+            Qwen4MoeTextMLPConfig::new(config.shared_expert_intermediate_size).init(config, device);
+        let shared_expert_gate = LinearConfig::new(config.hidden_size, 1)
+            .with_bias(false)
+            .init(device);
+
+        Qwen4MoeTextSparseMoeBlock {
+            gate,
+            experts,
+            shared_expert,
+            shared_expert_gate,
+        }
     }
 }
