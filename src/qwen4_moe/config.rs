@@ -14,7 +14,7 @@ fn default_seed() -> i64 {
 #[derive(Debug, Clone, Deserialize)]
 pub struct RopeParams {
     pub mrope_interleaved: bool,
-    pub mrope_section: Vec<usize>,
+    pub mrope_section: [usize; 3],
     pub partial_rotary_factor: f32,
     pub rope_theta: usize,
     pub rope_type: String,
