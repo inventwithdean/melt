@@ -2,7 +2,7 @@ use burn::{
     Tensor,
     config::Config,
     module::Module,
-    tensor::{Bool, Device, Int, ops::PadMode, s},
+    tensor::{Bool, DType, Device, Int, activation::relu, ops::PadMode, s},
 };
 
 use crate::qwen4_moe::config;
@@ -198,4 +198,54 @@ fn select_compression_indices(
 
     let prefix_offset: Tensor<3, Int> = cumulative_mask.slice(s![0, 0]).unsqueeze_dim(0); // (1, 1, 1)
     physical - 1 + prefix_offset
+}
+
+#[derive(Module, Debug)]
+struct Qwen4MoeTextIndexerSelector {
+    index_head_dim: usize,
+    token_budget: usize,
+    compress_ratio: usize,
+}
+
+impl Qwen4MoeTextIndexerSelector {
+    fn forward(
+        &self,
+        q: Tensor<4>,
+        k: Tensor<3>,
+        attention_mask: Tensor<2, Int>,
+    ) -> Tensor<3, Int> {
+        // q: (batch_size, seq_len, index_n_heads, index_head_dim)
+        // k: (batch_size, key_group, index_head_dim)
+        // attention_mask: (batch_size, kv_len + 1)
+        let k: Tensor<4> = k.cast(DType::F32).unsqueeze_dim(1).transpose(); // (batch_size, 1, index_head_dim, key_group)
+        // (batch_size, seq_len, index_n_heads, index_head_dim) @ (batch_size, 1, index_head_dim, key_group)
+        // -> (batch_size, seq_len, index_n_heads, key_group)
+        let scores = q.cast(DType::F32).matmul(k);
+        // (batch_size, seq_len, key_group)
+        let scores = relu(scores).sum_dim(2).squeeze_dim(2) / (self.index_head_dim as f32).sqrt();
+
+        select_compression_indices(
+            scores,
+            attention_mask,
+            self.token_budget,
+            self.compress_ratio,
+            true,
+        )
+    }
+}
+
+#[derive(Config, Debug)]
+struct Qwen4MoeTextIndexerSelectorConfig {}
+
+impl Qwen4MoeTextIndexerSelectorConfig {
+    fn init(&self, config: &config::TextConfig) -> Qwen4MoeTextIndexerSelector {
+        let index_head_dim = config.indexer_head_dim;
+        let token_budget = config.indexer_budget;
+        let compress_ratio = config.indexer_compress_ratio;
+        Qwen4MoeTextIndexerSelector {
+            index_head_dim,
+            token_budget,
+            compress_ratio,
+        }
+    }
 }
