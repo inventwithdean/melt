@@ -12,6 +12,15 @@ fn default_seed() -> i64 {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct RopeParams {
+    pub mrope_interleaved: bool,
+    pub mrope_section: Vec<usize>,
+    pub partial_rotary_factor: f32,
+    pub rope_theta: usize,
+    pub rope_type: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct TextConfig {
     pub head_dim: usize,
     pub hidden_size: usize,
@@ -42,6 +51,9 @@ pub struct TextConfig {
     pub hc_lowrank: usize,
     #[serde(default = "default_seed")]
     pub seed: i64,
+    // Qwen Sparse Attention
+    pub max_position_embeddings: usize,
+    pub rope_parameters: RopeParams,
     // Layers
     pub layer_types: Vec<LayerType>,
 }
