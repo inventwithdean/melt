@@ -301,3 +301,26 @@ fn prepare_compression_groups(
     let groups = groups.slice(s![.., ..-1, .., ..]);
     (groups, tail)
 }
+
+fn rotate_half(x: Tensor<4>) -> Tensor<4> {
+    let hidden_dim = x.dims()[3];
+    let x1 = x.clone().slice(s![.., .., .., ..hidden_dim / 2]);
+    let x2 = x.slice(s![.., .., .., hidden_dim / 2..]);
+    Tensor::cat(vec![-x2, x1], 3)
+}
+
+fn apply_rotary_pos_emb(
+    x: Tensor<4>,
+    cos: Tensor<3>,
+    sin: Tensor<3>,
+    unsqueeze_dim: usize,
+) -> Tensor<4> {
+    let cos = cos.unsqueeze_dim::<4>(unsqueeze_dim);
+    let sin = sin.unsqueeze_dim::<4>(unsqueeze_dim);
+    let rotary_dim = cos.dims()[3];
+
+    let x_rope = x.clone().slice(s![.., .., .., ..rotary_dim]);
+    let x_nope = x.slice(s![.., .., .., rotary_dim..]);
+    let x_rope = (x_rope.clone() * cos) + (rotate_half(x_rope) * sin);
+    Tensor::cat(vec![x_rope, x_nope], 3)
+}
