@@ -2,7 +2,7 @@ use burn::{
     Tensor,
     config::Config,
     module::Module,
-    tensor::{Bool, DType, Device, Int, activation::relu, ops::PadMode, s},
+    tensor::{Bool, DType, Device, IndexingUpdateOp, Int, activation::relu, ops::PadMode, s},
 };
 
 use crate::qwen4_moe::config;
@@ -248,4 +248,56 @@ impl Qwen4MoeTextIndexerSelectorConfig {
             compress_ratio,
         }
     }
+}
+
+fn prepare_compression_groups(
+    states: Tensor<3>,
+    attention_mask: Tensor<2, Int>,
+    group_size: usize,
+    tail: Option<Tensor<3>>,
+) -> (Tensor<4>, Tensor<3>) {
+    // states: (batch_size, seq_len, index_head_dim + 2 * rope_dim)
+    let [batch_size, seq_len, dim] = states.dims();
+    let device = &states.device();
+
+    let candidate_length = seq_len;
+    let num_candidates = (candidate_length + group_size - 1) / group_size;
+
+    let counts = attention_mask.slice(s![.., -(seq_len as isize + 1)..]);
+    let past_groups = counts.clone().slice(s![.., ..1]) / group_size as i64;
+    let new_groups = counts.clone().slice(s![.., -1..]) / group_size as i64 - past_groups.clone();
+
+    let window = if let Some(tail) = tail {
+        tail.pad(
+            [(0, num_candidates * group_size), (0, 0)],
+            PadMode::Constant(0.0),
+        )
+    } else {
+        Tensor::zeros([batch_size, (num_candidates + 1) * group_size, dim], device)
+    };
+
+    let slots =
+        (counts.clone().slice(s![.., 1..]) - 1 - past_groups * group_size as i64).clamp_min(0);
+    let valid = counts.clone().slice(s![.., 1..]) - counts.slice(s![.., ..-1]);
+    let valid = valid.greater_scalar(0);
+
+    let indices = slots
+        .unsqueeze_dim::<3>(2)
+        .expand([batch_size, seq_len, dim]);
+    let valid = valid.bool_not().unsqueeze_dim::<3>(2);
+    let states = states.mask_fill(valid, 0.0);
+
+    // (batch_size, (num_candidates + 1) * group_size, dim)
+    let window = window.scatter(1, indices, states, IndexingUpdateOp::Add);
+
+    let groups = window.reshape([batch_size, num_candidates + 1, group_size, dim]);
+
+    let new_groups = new_groups
+        .unsqueeze_dims::<4>(&[2, 3]) // (batch_size, 1, 1, 1)
+        .expand([batch_size, 1, group_size, dim]);
+
+    let tail = groups.clone().gather(1, new_groups).squeeze_dim::<3>(1); // (batch_size, group_size, dim)
+
+    let groups = groups.slice(s![.., ..-1, .., ..]);
+    (groups, tail)
 }
