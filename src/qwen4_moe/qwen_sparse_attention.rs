@@ -80,3 +80,28 @@ impl Qwen4MoeTextRotaryEmbeddingConfig {
         base.powf(exponent).recip() // (1/base^exponent)
     }
 }
+
+fn select_topk_indices(scores: Tensor<3>, budget: usize, deterministic: bool) -> Tensor<3, Int> {
+    // relevance score of each query against each compressed key group
+    // invalid/future/incomplete groups are already filler with -inf
+    // scores: (batch_size, seq_query, key_group)
+
+    let [batch_size, seq_query, key_group] = scores.dims();
+    let k = budget.min(key_group);
+
+    if k == 0 {
+        return Tensor::zeros([batch_size, seq_query, 0], &scores.device());
+    }
+    let (top_scores, indices) = if deterministic {
+        // The sort is unstable, but this function is called with deterministic = false anyway,
+        // so we're good
+        let (top_scores, indices) = scores.sort_descending_with_indices(2);
+        (
+            top_scores.slice(s![.., .., ..k]),
+            indices.slice(s![.., .., ..k]),
+        )
+    } else {
+        scores.topk_with_indices(k, 2)
+    };
+    indices.mask_fill(top_scores.equal_scalar(f32::NEG_INFINITY), -1)
+}
