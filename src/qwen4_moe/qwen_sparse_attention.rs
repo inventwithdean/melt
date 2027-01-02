@@ -2,7 +2,7 @@ use burn::{
     Tensor,
     config::Config,
     module::Module,
-    tensor::{Device, Int, s},
+    tensor::{Bool, Device, Int, ops::PadMode, s},
 };
 
 use crate::qwen4_moe::config;
@@ -83,14 +83,14 @@ impl Qwen4MoeTextRotaryEmbeddingConfig {
 
 fn select_topk_indices(scores: Tensor<3>, budget: usize, deterministic: bool) -> Tensor<3, Int> {
     // relevance score of each query against each compressed key group
-    // invalid/future/incomplete groups are already filler with -inf
-    // scores: (batch_size, seq_query, key_group)
+    // invalid/future/incomplete groups are already filled with -inf
+    // scores: (batch_size, seq_len, key_group)
 
-    let [batch_size, seq_query, key_group] = scores.dims();
+    let [batch_size, seq_len, key_group] = scores.dims();
     let k = budget.min(key_group);
 
     if k == 0 {
-        return Tensor::zeros([batch_size, seq_query, 0], &scores.device());
+        return Tensor::zeros([batch_size, seq_len, 0], &scores.device());
     }
     let (top_scores, indices) = if deterministic {
         // The sort is unstable, but this function is called with deterministic = false anyway,
@@ -104,4 +104,98 @@ fn select_topk_indices(scores: Tensor<3>, budget: usize, deterministic: bool) ->
         scores.topk_with_indices(k, 2)
     };
     indices.mask_fill(top_scores.equal_scalar(f32::NEG_INFINITY), -1)
+}
+
+fn select_compression_indices(
+    scores: Tensor<3>,
+    cumulative_mask: Tensor<2, Int>,
+    budget: usize,
+    group_size: usize,
+    include_tail: bool,
+) -> Tensor<3, Int> {
+    // scores: (batch_size, seq_len, key_group)
+    // cumulative count of valid tokens, with one extra 0 at the very beginning
+    // cumulative_mask: (batch_size, kv_len + 1)
+
+    // e.g. tokens: [PAD, A, B, C, PAD, D, E]
+    // cumulative_mask: [0, 0, 1, 2, 3, 3, 4, 5]
+    // complete groups: [AB, CD]
+
+    let [batch_size, seq_len, key_group] = scores.dims();
+
+    let counts: Tensor<3, Int> = cumulative_mask
+        .clone()
+        .slice(s![.., -(seq_len as isize + 1)..])
+        .unsqueeze_dim(2); // (batch_size, seq_len + 1, 1)
+
+    // 0 = PAD, 1 = valid token, >1 = start of a new prompt (multiple prompts packed in one row)
+    // [0, 1, 2, 3, 3, 4, 5] - [0, 0, 1, 2, 3, 3, 4]
+    // -> [0, 1, 1, 1, 0, 1, 1]
+    // (batch_size, seq_len, 1)
+    let increments = counts.clone().slice(s![.., 1.., ..]) - counts.clone().slice(s![.., ..-1, ..]);
+
+    // number of valid tokens that exist upto current token
+    // [0, 1, 2, 3, 3, 4, 5] masked fill becomes
+    // [0, 1, 2, 3, 0, 4, 5]
+    // (batch_size, seq_len, 1)
+    let query_counts = counts
+        .slice(s![.., 1.., ..])
+        .mask_fill(increments.clone().equal_scalar(0), 0);
+
+    // Only for packed sequences
+    let sequence_starts = (query_counts.clone() - 1)
+        .mask_fill(increments.lower_equal_scalar(1), 0)
+        .cummax(1); // (batch_size, seq_len, 1)
+    let first_group = sequence_starts / group_size as i64;
+
+    let complete_groups = query_counts.clone() / group_size as i64;
+
+    let device = &scores.device();
+    let candidates: Tensor<3, Int> = Tensor::arange(0..key_group, device).unsqueeze_dims(&[0, 1]); // (1, 1, key_group)
+    let invalid = (candidates.clone().lower(first_group))
+        | (candidates.greater_equal(complete_groups.clone()));
+    let scores = scores.mask_fill(invalid, f32::NEG_INFINITY);
+
+    let group_budget = budget / group_size;
+    let groups = select_topk_indices(scores, group_budget, false); // (batch_size, seq_len, k)
+
+    let offsets = Tensor::arange(0..group_size, device);
+    let indices = groups.unsqueeze_dim::<4>(3) * group_size as i64
+        + offsets.clone().unsqueeze_dims(&[0, 1, 2]); // (batch_size, seq_len, k, group_size)
+    let k = indices.dims()[2];
+    // (batch_size, seq_len, k * group_size)
+    let mut indices = indices
+        .reshape([batch_size, seq_len, k * group_size])
+        .clamp_min(-1);
+
+    if indices.dims()[2] < budget {
+        // (batch_size, seq_len, budget)
+        indices = indices.pad([(0, budget - k * group_size)], PadMode::Constant(-1.0))
+    }
+
+    if include_tail {
+        let tail =
+            complete_groups * group_size as i64 + offsets.slice(s![..-1]).unsqueeze_dims(&[0, 1]);
+        // (batch_size, seq_len, budget + group_size - 1)
+        indices = Tensor::cat(
+            vec![
+                indices,
+                tail.clone().mask_fill(tail.greater_equal(query_counts), -1),
+            ],
+            2,
+        );
+    }
+
+    let n_indices = indices.dims()[2];
+    let flat_indices = indices.reshape([batch_size, seq_len * n_indices, 1]);
+    let mask_expanded: Tensor<3, Int> = cumulative_mask.clone().unsqueeze_dim(1); // (batch_size, 1, kv_len + 1)
+
+    let physical = mask_expanded
+        .lower_equal(flat_indices) // (batch_size, seq_len * n_indices, kv_len + 1)
+        .int()
+        .sum_dim(2) // (batch_size, seq_len * n_indices, 1)
+        .reshape([batch_size, seq_len, n_indices]);
+
+    let prefix_offset: Tensor<3, Int> = cumulative_mask.slice(s![0, 0]).unsqueeze_dim(0); // (1, 1, 1)
+    physical - 1 + prefix_offset
 }
