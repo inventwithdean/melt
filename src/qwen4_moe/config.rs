@@ -54,6 +54,11 @@ pub struct TextConfig {
     // Qwen Sparse Attention
     pub max_position_embeddings: usize,
     pub rope_parameters: RopeParams,
+    pub indexer_head_dim: usize,
+    pub indexer_budget: usize,
+    pub indexer_compress_ratio: usize,
+    pub indexer_kv_heads: usize,
+    pub indexer_n_heads: usize,
     // Layers
     pub layer_types: Vec<LayerType>,
 }
